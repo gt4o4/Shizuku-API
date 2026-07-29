@@ -9,10 +9,10 @@
  * This class never calls System.exit and touches no process-global state, so it is
  * the seam a future privileged-side daemon would cut along.
  *
- * Pipe mode only for now (tty = 0), which is what scripting needs and what the
- * two upstream defects break.  A pty is allocated by the SERVER when the tty mask
- * is non-zero; the client always holds ordinary pipes either way, so adding pty
- * support later does not change the barrier logic below.
+ * Both pipe and pty mode.  The pty is allocated by the SERVER when the tty mask is
+ * non-zero; the client holds ordinary pipes either way, which is why the barrier
+ * logic below is identical in both modes.  Scripts should force pipe mode: a pty
+ * is not byte-transparent (see Main.ttyMask).
  *
  * The two fixes, both of which are upstream one-liners in RishTerminal:
  *
