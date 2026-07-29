@@ -53,20 +53,36 @@ public final class Session {
         this.protocol = protocol;
     }
 
-    /** Runs argv privileged, wired to our own std fds. Returns its real status. */
-    public int run(String[] argv, String[] env, String dir) throws Exception {
+    /**
+     * Runs argv privileged, wired to our own std fds. Returns its real status.
+     *
+     * @param tty mask of which of OUR std fds are terminals (0 = pure pipe mode).
+     *            Non-zero makes the server allocate a pty for the remote shell.
+     *            When ATTY_ERR is set the server gives the child the pty for stderr
+     *            too, so there is no separate stderr pipe and everything the remote
+     *            writes is merged by the terminal — exactly as a real tty behaves.
+     */
+    public int run(String[] argv, String[] env, String dir, byte tty) throws Exception {
+        final boolean separateStderr = (tty & Tty.ATTY_ERR) == 0;
+
         FileDescriptor[] stdin = Os.pipe();
         FileDescriptor[] stdout = Os.pipe();
-        FileDescriptor[] stderr = Os.pipe();
+        FileDescriptor[] stderr = separateStderr ? Os.pipe() : null;
 
-        final byte tty = 0; // pipe mode: server allocates no pty, stderr stays separate
+        int ttyFd = -1;
+        if (tty != 0 && Tty.available()) {
+            // Raw mode BEFORE the shell starts, so no keystroke is cooked locally.
+            ttyFd = Tty.rawMode(tty);
+        }
 
         try {
             protocol.callVoid(Protocol.TX_CREATE_HOST, d -> {
                 d.writeByte(tty);
                 d.writeFileDescriptor(stdin[0]);   // remote stdin  (read end)
                 d.writeFileDescriptor(stdout[1]);  // remote stdout (write end)
-                d.writeFileDescriptor(stderr[1]);  // remote stderr (write end) -- own pipe
+                if (separateStderr) {
+                    d.writeFileDescriptor(stderr[1]);
+                }
                 d.writeStringArray(argv);
                 d.writeStringArray(env == null ? new String[0] : env);
                 d.writeString(dir == null ? "/" : dir);
@@ -76,31 +92,85 @@ public final class Session {
             // us from ever seeing EOF.
             closeQuietly(stdin[0]);
             closeQuietly(stdout[1]);
-            closeQuietly(stderr[1]);
+            if (separateStderr) {
+                closeQuietly(stderr[1]);
+            }
         }
 
-        Pump outPump = new Pump("rish-stdout", stdout[0], FileDescriptor.out, true);
-        Pump errPump = new Pump("rish-stderr", stderr[0], FileDescriptor.err, true);
-        Thread inPump = Pump.stdinForwarder(FileDescriptor.in, stdin[1]);
+        try {
+            if (ttyFd >= 0) {
+                // The server sizes the pty from what we report, so send the current
+                // size once up front rather than relying on a resize ever happening.
+                sendWinSize(tty);
+                startWinchWatcher(tty);
+            }
 
-        outPump.start();
-        errPump.start();
-        inPump.start();
+            // In pty mode the remote's stderr comes back merged on the pty, so it
+            // must go to fd 1.  Writing merged pty output to fd 2 is upstream's
+            // "output arrives on stderr" behaviour.
+            Pump outPump = new Pump("rish-stdout", stdout[0], FileDescriptor.out, true);
+            Pump errPump = separateStderr
+                    ? new Pump("rish-stderr", stderr[0], FileDescriptor.err, true)
+                    : null;
+            Thread inPump = Pump.stdinForwarder(FileDescriptor.in, stdin[1]);
 
-        // BARRIER 1 (data): run both output streams to EOF, then join.  EOF is the
-        // only event causally after the remote's bytes have traversed the server's
-        // copy loop; the join is what puts it after our own write(2).
-        boolean drained = joinBounded(outPump, errPump);
+            outPump.start();
+            if (errPump != null) {
+                errPump.start();
+            }
+            inPump.start();
 
-        // BARRIER 2 (status): the server's reaper is unjoined, so poll the sentinel.
-        int status = awaitStatus();
+            // BARRIER 1 (data): run the output streams to EOF, then join.  EOF is
+            // the only event causally after the remote's bytes have traversed the
+            // server's copy loop; the join is what puts it after our own write(2).
+            boolean drained = joinBounded(outPump, errPump);
 
-        if (!drained) {
-            // A remote grandchild still holds the write end.  Report the real
-            // status anyway rather than hanging or lying with 0.
-            warn("output stream still open after remote exit; some output may be missing");
+            // BARRIER 2 (status): the server's reaper is unjoined, poll the sentinel.
+            int status = awaitStatus();
+
+            if (!drained) {
+                // A remote grandchild still holds the write end.  Report the real
+                // status anyway rather than hanging or lying with 0.
+                warn("output stream still open after remote exit; some output may be missing");
+            }
+            return status;
+        } finally {
+            if (ttyFd >= 0) {
+                // Leaving the user's terminal in raw mode is the most visible
+                // possible regression, so this is unconditional.
+                Tty.restore();
+            }
         }
-        return status;
+    }
+
+    private void sendWinSize(byte tty) {
+        try {
+            long packed = Tty.winSize(tty);
+            if (packed != 0) {
+                protocol.setWindowSize(packed);
+            }
+        } catch (Exception e) {
+            // A missing window size is cosmetic; never fail the command over it.
+            Main.debug("setWindowSize failed: " + e);
+        }
+    }
+
+    /** Forwards SIGWINCH to the remote pty for as long as the command runs. */
+    private void startWinchWatcher(byte tty) {
+        Thread t = new Thread(() -> {
+            while (true) {
+                try {
+                    long packed = Tty.awaitWinch(tty);
+                    if (packed != 0) {
+                        protocol.setWindowSize(packed);
+                    }
+                } catch (Throwable e) {
+                    return;
+                }
+            }
+        }, "rish-winch");
+        t.setDaemon(true);
+        t.start();
     }
 
     /**
@@ -111,9 +181,11 @@ public final class Session {
     private boolean joinBounded(Pump out, Pump err) throws Exception {
         long deadline = 0;
         while (true) {
-            if (!out.isAlive() && !err.isAlive()) {
+            if (!out.isAlive() && (err == null || !err.isAlive())) {
                 out.join();
-                err.join();
+                if (err != null) {
+                    err.join();
+                }
                 return true;
             }
             if (deadline == 0) {

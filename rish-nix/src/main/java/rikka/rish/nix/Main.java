@@ -112,7 +112,28 @@ public final class Main {
                             + "; grant it in the Shizuku app");
         }
 
-        String[] argv = toArgv(args);
+        // Everything past the first non-flag argument belongs to the remote shell,
+        // so our own flags must be recognised only at the front.
+        byte forced = -1;
+        int skip = 0;
+        while (skip < args.length) {
+            if ("--no-tty".equals(args[skip])) {
+                forced = 0;
+                skip++;
+            } else if ("--tty".equals(args[skip])) {
+                forced = Tty.ATTY_ALL;
+                skip++;
+            } else {
+                break;
+            }
+        }
+        String[] rest = skip == 0 ? args : java.util.Arrays.copyOfRange(args, skip, args.length);
+
+        Tty.load();
+        byte tty = ttyMask(forced);
+        debug("tty mask=" + tty + " (native " + (Tty.available() ? "loaded" : "unavailable") + ")");
+
+        String[] argv = toArgv(rest);
         debug("argv=" + java.util.Arrays.toString(argv));
 
         // Always send a NON-EMPTY env, even though the server discards it unless
@@ -124,7 +145,7 @@ public final class Main {
         String[] env = environ();
 
         return new Session(protocol).run(argv, env, System.getenv("HOME") == null
-                ? "/" : System.getenv("HOME"));
+                ? "/" : System.getenv("HOME"), tty);
     }
 
     /**
@@ -139,6 +160,28 @@ public final class Main {
      */
     private static String[] toArgv(String[] args) {
         return args;
+    }
+
+    /**
+     * Which of our std fds are terminals, and hence whether the server allocates a
+     * pty.  `--no-tty` / `RISH_TTY=0` force pipes, which scripts should prefer:
+     * even a correct pty is not byte-transparent (ONLCR turns \n into \r\n, input
+     * is echoed back into the output stream, ^C becomes SIGINT), so
+     * `rish -c 'screencap -p' > x.png` from an interactive terminal would corrupt
+     * the PNG in pty mode no matter how correct the pumps are.
+     */
+    private static byte ttyMask(byte forced) {
+        if (forced >= 0) {
+            return forced;
+        }
+        String env = System.getenv("RISH_TTY");
+        if ("0".equals(env)) {
+            return 0;
+        }
+        if ("1".equals(env)) {
+            return Tty.ATTY_ALL;
+        }
+        return Tty.currentMask();
     }
 
     private static String[] environ() {
