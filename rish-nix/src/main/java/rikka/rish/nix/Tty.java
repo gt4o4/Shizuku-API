@@ -35,14 +35,14 @@ final class Tty {
     static boolean load() {
         String path = System.getProperty("rish.nativeLib");
         if (path == null || path.isEmpty()) {
-            Main.debug("rish.nativeLib is unset; pty support disabled");
+            Client.debug("rish.nativeLib is unset; pty support disabled");
             return false;
         }
         try {
             System.load(path);
             available = true;
         } catch (Throwable t) {
-            Main.debug("could not load " + path + ": " + t);
+            Client.debug("could not load " + path + ": " + t);
             available = false;
         }
         return available;

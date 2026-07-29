@@ -12,7 +12,7 @@
  * Both pipe and pty mode.  The pty is allocated by the SERVER when the tty mask is
  * non-zero; the client holds ordinary pipes either way, which is why the barrier
  * logic below is identical in both modes.  Scripts should force pipe mode: a pty
- * is not byte-transparent (see Main.ttyMask).
+ * is not byte-transparent (see Client.ttyMask).
  *
  * The two fixes, both of which are upstream one-liners in RishTerminal:
  *
@@ -151,7 +151,7 @@ public final class Session {
             }
         } catch (Exception e) {
             // A missing window size is cosmetic; never fail the command over it.
-            Main.debug("setWindowSize failed: " + e);
+            Client.debug("setWindowSize failed: " + e);
         }
     }
 
