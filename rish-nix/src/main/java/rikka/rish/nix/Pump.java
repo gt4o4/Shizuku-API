@@ -80,10 +80,6 @@ final class Pump extends Thread {
                     if (e.errno == android.system.OsConstants.EINTR) {
                         continue;
                     }
-                    // EIO on a pty master is that side's EOF, not a failure.
-                    if (e.errno == android.system.OsConstants.EIO) {
-                        break;
-                    }
                     throw new IOException(e);
                 }
                 if (n <= 0) {
@@ -148,13 +144,14 @@ final class Pump extends Thread {
                     if (n <= 0) {
                         break;
                     }
+                    // Loop until the whole chunk is written.  Breaking out early on a
+                    // short write would silently drop the tail and leave the remote's
+                    // input stream misaligned — corruption, not truncation.  Os.write
+                    // throws rather than returning 0, so a genuine failure exits via
+                    // the catch below.
                     int off = 0;
                     while (off < n) {
-                        int w = Os.write(remoteWrite, buf, off, n - off);
-                        if (w <= 0) {
-                            break;
-                        }
-                        off += w;
+                        off += Os.write(remoteWrite, buf, off, n - off);
                     }
                 }
             } catch (Throwable ignored) {

@@ -356,11 +356,6 @@ public final class Session {
     }
 
     private static void warn(String message) {
-        try {
-            byte[] b = ("rish: " + message + "\n").getBytes("UTF-8");
-            Os.write(FileDescriptor.err, b, 0, b.length);
-        } catch (Exception ignored) {
-            // diagnostics must never be fatal
-        }
+        Client.note(message);
     }
 }

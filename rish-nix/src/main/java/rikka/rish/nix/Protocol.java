@@ -39,7 +39,6 @@ public final class Protocol {
 
     /** code = 1 + AIDL id; verified against dev.rikka.shizuku:aidl and the installed server. */
     public static final int TX_GET_VERSION = 3;
-    public static final int TX_REQUEST_PERMISSION = 15;
     public static final int TX_CHECK_SELF_PERMISSION = 16;
     public static final int TX_ATTACH_APPLICATION = 18;
 
@@ -111,10 +110,6 @@ public final class Protocol {
         return call(TX_CHECK_SELF_PERMISSION, null, r -> r.readInt() != 0);
     }
 
-    public void requestPermission(int requestCode) throws Exception {
-        callVoid(TX_REQUEST_PERMISSION, d -> d.writeInt(requestCode));
-    }
-
     /** RishHost.getExitCode(): EXIT_CODE_UNSET until the server's reaper runs. */
     public int getExitCode() throws Exception {
         return call(TX_GET_EXIT_CODE, null, Parcel::readInt);
@@ -148,21 +143,21 @@ public final class Protocol {
     }
 
     /**
-     * Local IShizukuApplication.  The server calls back into this after
-     * attachApplication to report its version and whether we are authorised.
-     * Codes are from IShizukuApplication.aidl (1 + declared id).
+     * Local IShizukuApplication.  The server needs a binder to call back into or
+     * attachApplication is refused, but we deliberately read nothing out of the
+     * callback: it reports the server version and our permission, both of which we
+     * then fetch synchronously anyway (getVersion / checkSelfPermission), and doing
+     * it synchronously avoids depending on a `oneway` callback having landed.
+     *
+     * showPermissionConfirmation is NOT oneway, so answering every code we are sent
+     * is what keeps the server from blocking on us.  Codes are from
+     * IShizukuApplication.aidl (1 + declared id).
      */
     public static final class AppBinder extends Binder implements IInterface {
         private static final String APP_TOKEN = "moe.shizuku.server.IShizukuApplication";
         private static final int TX_BIND_APPLICATION = 2;
         private static final int TX_REQUEST_PERMISSION_RESULT = 3;
         private static final int TX_SHOW_PERMISSION_CONFIRMATION = 10001;
-
-        private static final String REPLY_VERSION = "shizuku:attach-reply-version";
-        private static final String REPLY_PERMISSION = "shizuku:attach-reply-permission-granted";
-
-        public volatile int serverVersion = -1;
-        public volatile boolean permissionGranted;
 
         public AppBinder() {
             attachInterface(this, APP_TOKEN);
@@ -177,19 +172,7 @@ public final class Protocol {
         protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                 throws RemoteException {
             switch (code) {
-                case TX_BIND_APPLICATION: {
-                    data.enforceInterface(APP_TOKEN);
-                    if (data.readInt() != 0) {
-                        Bundle b = Bundle.CREATOR.createFromParcel(data);
-                        b.setClassLoader(AppBinder.class.getClassLoader());
-                        serverVersion = b.getInt(REPLY_VERSION, -1);
-                        permissionGranted = b.getBoolean(REPLY_PERMISSION, false);
-                    }
-                    if (reply != null) {
-                        reply.writeNoException();
-                    }
-                    return true;
-                }
+                case TX_BIND_APPLICATION:
                 case TX_REQUEST_PERMISSION_RESULT:
                 case TX_SHOW_PERMISSION_CONFIRMATION: {
                     // Unused by a non-interactive client, but must be answered so
