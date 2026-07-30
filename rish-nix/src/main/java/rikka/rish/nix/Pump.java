@@ -32,32 +32,38 @@ final class Pump extends Thread {
 
     private final FileDescriptor in;
     private final OutputStream out;
-    private final boolean closeInOnExit;
 
     private volatile long bytes;
     private volatile boolean brokenPipe;
     private volatile IOException error;
 
     /**
-     * @param in    fd to drain until EOF
+     * @param in    fd to drain until EOF; closed when this thread ends
      * @param outFd destination; not closed, since it is one of our own std fds
      */
-    Pump(String name, FileDescriptor in, FileDescriptor outFd, boolean closeInOnExit) {
+    Pump(String name, FileDescriptor in, FileDescriptor outFd) {
         super(name);
         this.in = in;
         this.out = new FileOutputStream(outFd);
-        this.closeInOnExit = closeInOnExit;
         setDaemon(true);
     }
 
+    /** Bytes successfully written. Reported in the truncation diagnostic. */
     long bytes() {
         return bytes;
     }
 
+    /**
+     * True when the destination went away (EPIPE) — the benign `| head -1` case,
+     * where the remote's own status is the right answer. Distinguished from every
+     * other write failure precisely because {@link #error()} must not be ignored:
+     * see Session's use of firstRealFailure.
+     */
     boolean brokenPipe() {
         return brokenPipe;
     }
 
+    /** The failure that ended this pump early, or null if it reached EOF. */
     IOException error() {
         return error;
     }
@@ -87,24 +93,41 @@ final class Pump extends Thread {
                     out.write(buf, 0, n);
                     bytes += n;
                 } catch (IOException e) {
-                    // `rish ... | head -1` closes our stdout.  Stop pumping and let
-                    // the caller proceed to the status barrier; the server notices
-                    // its own failing write and reaps the remote.
-                    brokenPipe = true;
+                    // Record it either way, and let the caller decide.  EPIPE is the
+                    // benign case — `rish ... | head -1` closes our stdout, the server
+                    // notices its own failing write and reaps the remote, so the
+                    // remote's status is the right answer.  ANY OTHER failure (ENOSPC,
+                    // EDQUOT, EFBIG, a closed fd) means we are silently truncating the
+                    // remote's output, which must not be reported as success.
+                    error = e;
+                    brokenPipe = isBrokenPipe(e);
                     break;
                 }
             }
         } catch (IOException e) {
             error = e;
         } finally {
-            if (closeInOnExit) {
-                try {
-                    Os.close(in);
-                } catch (ErrnoException ignored) {
-                    // best effort
-                }
+            try {
+                Os.close(in);
+            } catch (ErrnoException ignored) {
+                // best effort
             }
         }
+    }
+
+    /** EPIPE, however the platform chose to wrap it. */
+    private static boolean isBrokenPipe(IOException e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof ErrnoException
+                    && ((ErrnoException) t).errno == android.system.OsConstants.EPIPE) {
+                return true;
+            }
+            String m = t.getMessage();
+            if (m != null && m.toLowerCase(java.util.Locale.ROOT).contains("broken pipe")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Feeds our stdin to the remote, closing the remote's stdin on EOF. */

@@ -65,7 +65,21 @@ final class Tty {
     /** @return the tty fd now in raw mode, or -1 if there is no terminal. */
     static native int rawMode(byte tty);
 
-    static native void restore();
+    /**
+     * Restore the saved terminal modes.  Safe to call unconditionally — Session's
+     * finally does, so that a throw between rawMode and teardown cannot leave the
+     * user's terminal raw.  The availability check is here rather than at the call
+     * site because invoking a native method at all is what fails when the library
+     * never loaded: without it this throws UnsatisfiedLinkError out of a finally
+     * block and turns a working command into exit 123.
+     */
+    static void restore() {
+        if (available) {
+            nativeRestore();
+        }
+    }
+
+    private static native void nativeRestore();
 
     /** TIOCGWINSZ packed into a long, in the layout the server unpacks. */
     static native long winSize(byte tty);

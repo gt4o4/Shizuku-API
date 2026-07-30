@@ -80,6 +80,13 @@ public final class Client {
             status = fail(EXIT_PROTOCOL, e.getMessage());
         } catch (SecurityException e) {
             status = fail(EXIT_DENIED, "permission denied by Shizuku: " + e.getMessage());
+        } catch (android.os.DeadObjectException e) {
+            // The server went away mid-command.  This used to fall through to the
+            // catch-all below and report 123 "our own bug" with a raw Java stack
+            // trace, which is the wrong diagnosis in the one situation where an
+            // operator most needs the right one.
+            status = fail(EXIT_UNAVAILABLE,
+                    "the Shizuku server went away mid-command (was it restarted?)");
         } catch (Throwable t) {
             status = fail(EXIT_INTERNAL, describe(t));
         }
@@ -150,8 +157,20 @@ public final class Client {
         // why it never hits this.
         String[] env = environ();
 
-        return new Session(protocol).run(argv, env, System.getenv("HOME") == null
-                ? "/" : System.getenv("HOME"), tty);
+        // The INVOKING cwd, which is what upstream sends (`new File("").getAbsolutePath()`
+        // resolves to user.dir).  We used to send $HOME, which the server can never
+        // honour: it gates chdir on access(dir, X_OK) and uid 2000 cannot traverse
+        // app-private storage, so the remote silently landed in the server's cwd and
+        // `cd /sdcard && rish -c pwd` disagreed with upstream.  The gate still fails
+        // for a cwd inside app-private storage, so make that visible rather than
+        // pretending it worked.
+        String dir = System.getProperty("user.dir");
+        if (dir == null || dir.isEmpty()) {
+            dir = "/";
+        }
+        debug("dir=" + dir + " (the server ignores it unless uid 2000 can traverse it)");
+
+        return new Session(protocol).run(argv, env, dir, tty);
     }
 
     /**
@@ -175,19 +194,73 @@ public final class Client {
      * is echoed back into the output stream, ^C becomes SIGINT), so
      * `rish -c 'screencap -p' > x.png` from an interactive terminal would corrupt
      * the PNG in pty mode no matter how correct the pumps are.
+     *
+     * The mask is NORMALISED here and nowhere else.  That placement is load-bearing:
+     * Session derives `separateStderr` from it before writing the createHost parcel,
+     * so normalising later would make the client write a stderr fd the server does
+     * not read — the parcel would desynchronise and the server would read argv out
+     * of the fd slot.
      */
     private static byte ttyMask(byte forced) {
+        byte m;
         if (forced >= 0) {
-            return forced;
+            m = forced;
+        } else {
+            String env = System.getenv("RISH_TTY");
+            if ("0".equals(env)) {
+                return 0;
+            }
+            m = "1".equals(env) ? Tty.ATTY_ALL : Tty.currentMask();
         }
-        String env = System.getenv("RISH_TTY");
-        if ("0".equals(env)) {
+        return sanitise(m);
+    }
+
+    /**
+     * Reduce a requested mask to one the server actually implements correctly.
+     *
+     * The server only behaves for masks 0, 2, 3, 6 and 7.  It opens a pty whenever
+     * the mask is non-zero, but reads the master ONLY when ATTY_OUT is set
+     * (rikka_rish_RishHost.cpp: `if (out_tty) transfer_async(ptmx, stdout_write)`),
+     * and it allocates a separate stderr pipe only when ATTY_ERR is clear.  So masks
+     * 1, 4 and 5 hand the child a pty nobody drains:
+     *
+     *   mask 4/5 (ERR without OUT) — remote stderr is written to the pts and
+     *     discarded outright, and the child blocks once the master's unread buffer
+     *     fills.  Reproduced: `rish -c 'ls /nonexistent' >file` from a terminal
+     *     printed the error nowhere at all, on either stream.
+     *   mask 1 (IN without OUT) — the pts echoes our forwarded input into the same
+     *     unread master, so typing is invisible and input eventually stalls.
+     *
+     * Clearing the mask for those three is the identity on every mask that already
+     * worked, so this cannot regress a working case.  Adding OUT instead would be
+     * wrong: with ERR set the merged pty stream is routed to fd 1, which would put
+     * ONLCR-mangled bytes into a redirected `screencap -p`.
+     */
+    private static byte sanitise(byte m) {
+        if (m == 0) {
             return 0;
         }
-        if ("1".equals(env)) {
-            return Tty.ATTY_ALL;
+        // A pty we cannot put our own terminal into raw mode for is worse than no
+        // pty: the remote echoes while our line discipline also echoes, ^C kills us
+        // instead of the remote, and the remote pty stays 0x0.  The auto-detect path
+        // already implied this via Tty.currentMask(); a forced mask must not bypass it.
+        if (!Tty.available()) {
+            debug("no native tty helper; forcing pipe mode");
+            return 0;
         }
-        return Tty.currentMask();
+        // Claiming ATTY_IN when stdin is not really a terminal makes the server wire
+        // our stdin pipe into the pty master. Our forwarder closes that pipe on EOF,
+        // which on this server did NOT kill the remote when tested — but the claim is
+        // false either way, and a false claim is what the two bugs above are made of.
+        if ((m & Tty.ATTY_IN) != 0 && (Tty.currentMask() & Tty.ATTY_IN) == 0) {
+            m &= ~Tty.ATTY_IN;
+            debug("stdin is not a terminal; cleared ATTY_IN");
+        }
+        if ((m & Tty.ATTY_OUT) == 0) {
+            debug("mask " + m + " has no ATTY_OUT; the server would not drain the pty — forcing pipe mode");
+            return 0;
+        }
+        return m;
     }
 
     private static String[] environ() {
@@ -221,12 +294,23 @@ public final class Client {
     }
 
     private static String describe(Throwable t) {
-        StringBuilder sb = new StringBuilder(t.getClass().getName());
-        if (t.getMessage() != null) {
-            sb.append(": ").append(t.getMessage());
-        }
-        for (StackTraceElement e : t.getStackTrace()) {
-            sb.append("\n  at ").append(e);
+        StringBuilder sb = new StringBuilder();
+        for (Throwable c = t; c != null; c = c.getCause()) {
+            // The cause chain matters: a wrapped ErrnoException carries the errno,
+            // which is the whole diagnosis, and printing only the outermost frame
+            // threw it away.
+            sb.append(c == t ? "" : "\ncaused by ").append(c.getClass().getName());
+            if (c.getMessage() != null) {
+                sb.append(": ").append(c.getMessage());
+            }
+            if (c == t) {
+                for (StackTraceElement e : c.getStackTrace()) {
+                    sb.append("\n  at ").append(e);
+                }
+            }
+            if (c.getCause() == c) {
+                break;
+            }
         }
         return sb.toString();
     }
