@@ -13,8 +13,12 @@ the Shizuku 13.6.0 server (the current latest release):
 | `echo MARKER` into a pipe, 20 trials | 12/20 | **20/20** |
 | remote stderr reaching our stderr, 10 trials | **0/10** | **10/10** |
 | stdout / stderr kept apart | crossed | correct |
-| `screencap -p` PNG | — | header + 114 462 bytes intact |
-| 2 MB transfer, repeated | — | 2 074 948 bytes, identical md5 ×3 |
+| `screencap -p` PNG | — | header + bytes intact |
+| 2 MB transfer, repeated | — | 2 074 948 bytes, identical md5 |
+| pty: remote `tty` | `/dev/pts/N` | `/dev/pts/N` (parity) |
+| pty: resize mid-session | ignored | remote `stty size` follows |
+| local write fails | remote's status (0) | **119** + byte count |
+| payload redirects its own streams | — | its real status, not a 5 s timeout |
 
 ## Why upstream fails
 
@@ -76,14 +80,24 @@ almost every transaction on an attached `(uid, pid)` client record — including
 `getVersion`, which fails with *"Permission Denial: getVersion from pid=N is not
 an attached client"*. `attachApplication` (code 18) must be the first call.
 
-**Never send an empty env array.** With `String[0]` the server's native
-argv/env marshalling misbehaves; always send a populated environment (the server
-discards it anyway unless `RISH_PRESERVE_ENV=1`).
+**The env is sent in full, but the server discards it** unless the array contains
+`RISH_PRESERVE_ENV=1` — it scans for exactly that, then sets `env = null` for a
+non-root server. So `String[0]` and a full environment reach the child identically.
+An earlier note here blamed an empty array for a garbled remote script; that was a
+misdiagnosis of the duplicated-`argv[0]` trap above, which was fixed in the same edit.
 
-**Use `Looper.prepare()`, not `prepareMainLooper()`.** The main looper refuses
-`quit()` ("Main thread not allowed to quit"), and this client must stop looping
-both on the reply and on the timeout. Binder transactions arrive on binder
-threads either way.
+**The remote cwd is the invoking cwd, and often ignored.** The server gates `chdir`
+on `access(dir, X_OK)`, which uid 2000 cannot satisfy for app-private storage, so a
+cwd under `$HOME` silently leaves the remote in the server's directory. Sending
+`$HOME` (as this client first did) can therefore never work; sending `user.dir`
+matches upstream and works wherever the directory is world-executable.
+
+**The loader owns the Looper, and arms a 5-second suicide timer.** `Client.main`
+calls `handler.removeCallbacksAndMessages(null)` first thing, because upstream's
+`postDelayed(abort, 5000)` calls `System.exit(1)` with a "Request timeout … battery
+optimization" message. It covers the pre-handoff window only; left armed it caps
+every privileged command at five seconds. It must be the `(null)` form — the abort is
+an unnamed lambda we hold no reference to.
 
 **`android.jar` cannot be a `-bootclasspath`.** It is a framework jar with no
 `java.lang.invoke.LambdaMetafactory`, so every lambda fails to compile with
@@ -94,14 +108,26 @@ supply `java.*`; `d8 --lib` re-checks against the framework afterwards.
 
 | file | purpose |
 |---|---|
-| `Main.java` | entry point; binder acquisition, attach, version pin, exit-code table. The only `System.exit`. |
+| `Client.java` | entered by upstream's `ShizukuShellLoader` with the binder already acquired; attach, version floor, arg parsing, exit-code table. The only `System.exit`. |
 | `Session.java` | one command end to end: pipes → createHost → pumps → both barriers → real status. Calls no `System.exit` and touches no global state, so it is the seam a privileged-side daemon would cut along. |
 | `Protocol.java` | transaction codes, the single safe `transact` helper, and the local `IShizukuApplication`. |
 | `Pump.java` | joinable byte pump plus the stdin forwarder. |
 
-Pipe mode only for now (`tty = 0`), which is what scripting needs. A pty is
-allocated by the *server* when the tty mask is non-zero; the client holds ordinary
-pipes either way, so adding pty support later does not change the barrier logic.
+Both pipe and pty mode. The pty is allocated by the *server*; the client holds
+ordinary pipes either way, which is why the barrier logic is identical in both.
+
+**The server only implements masks 0, 2, 3, 6 and 7.** It opens a pty whenever the
+mask is non-zero but reads the master only when stdout is a tty, so masks 1, 4 and 5
+hand the child a pty nobody drains — remote stderr is discarded outright and the
+remote eventually blocks. Mask 5 is the everyday `rish -c 'screencap -p' > x.png`
+from a terminal. `Client.sanitise` therefore normalises the mask in one place (and
+before `separateStderr` is derived from it, or the `createHost` parcel would
+desynchronise): no native helper → pipes, `ATTY_IN` cleared unless stdin really is a
+tty, and any mask without `ATTY_OUT` → pipes.
+
+Raw mode is entered only when `ATTY_IN` is set. Doing it for any non-zero mask
+cleared `ISIG` on a terminal nothing was reading, which made
+`echo x | rish -c 'sleep 60'` uninterruptible.
 
 ## Provenance
 
@@ -110,12 +136,14 @@ Derived from two upstreams, both permissive:
 - `rikka.rish.*` (`RishTerminal`, `RishService`, `RishConfig`) and the
   createHost/getExitCode wire format — **RikkaApps/Shizuku-API, MIT**. This
   repository's `LICENSE` is that licence, unmodified.
-- The `REQUEST_BINDER` broadcast handshake in `Main.java` is derived from
-  `rikka.shizuku.shell.ShizukuShellLoader` in **RikkaApps/Shizuku, Apache-2.0**.
-  Changes: hidden framework calls go through reflection rather than compile-time
-  stubs; the delegation into the installed manager APK's
-  `moe.shizuku.manager.shell.Shell` is removed (that is where the bugs live); and
-  the unconditional `System.exit(0)` after `Looper.loop()` is gone.
+- The `REQUEST_BINDER` handshake is no longer reimplemented here at all: upstream's
+  `rikka.shizuku.shell.ShizukuShellLoader` (**RikkaApps/Shizuku, Apache-2.0**) is
+  compiled into the same dex and reflects into `Client.main`, so there is only one
+  handshake to maintain and we inherit its Android 8.0/8.1 fallback. The fork of that
+  file removes the `BaseDexClassLoader` hop into the manager APK — which is what
+  eliminated the `dev.rikka.tools.refine` dependency and made the dex buildable with
+  plain `javac` + `d8` — and drops package auto-detection so
+  `dev.rikka.hidden:compat` is not dexed.
 
 The interface token `moe.shizuku.server.IShizukuService` and the private rish
 transaction base `30000` are not published; they were recovered from the publicly
