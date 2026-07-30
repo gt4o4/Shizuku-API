@@ -53,8 +53,14 @@ import java.io.FileDescriptor;
 
 public final class Client {
 
-    /** Shizuku server major versions this client's pinned protocol was verified against. */
-    private static final int[] ACCEPTED_SERVER_VERSIONS = { 13 };
+    /**
+     * Lowest server this client's pinned protocol was verified against.  A FLOOR, not
+     * an exact set: the private rish protocol (transaction base 30000) is independent
+     * of IShizukuService's version, so pinning {13} exactly would brick every
+     * invocation the day Shizuku ships SERVER_VERSION 14, even though nothing relevant
+     * changed.  A server too old to have the attach-v13 API still fails loudly.
+     */
+    private static final int MIN_SERVER_VERSION = 13;
 
     static final int EXIT_UNAVAILABLE = 120; // binder gone
     static final int EXIT_DENIED = 121;      // permission not granted
@@ -95,9 +101,9 @@ public final class Client {
     }
 
     private static int run(String[] args, String callingPackage, IBinder binder) throws Exception {
-        if (binder == null || !binder.pingBinder()) {
-            // A null binder is already reported by the loader as "Server is not
-            // running"; this covers a binder that died since the handshake.
+        // The loader reports a null binder itself ("Server is not running") before it
+        // ever posts to us, so only death between the handoff and here is reachable.
+        if (!binder.pingBinder()) {
             return fail(EXIT_UNAVAILABLE, "the Shizuku binder is no longer alive");
         }
 
@@ -113,10 +119,10 @@ public final class Client {
 
         int version = protocol.getVersion();
         debug("server version " + version);
-        if (!accepted(version)) {
+        if (version < MIN_SERVER_VERSION) {
             throw new Protocol.ProtocolMismatch(
-                    "unsupported Shizuku server version " + version
-                            + " (this client pinned " + describeAccepted() + ")");
+                    "Shizuku server version " + version + " is older than the "
+                            + MIN_SERVER_VERSION + " this client requires");
         }
 
         if (!protocol.checkSelfPermission()) {
@@ -146,7 +152,14 @@ public final class Client {
         byte tty = ttyMask(forced);
         debug("tty mask=" + tty + " (native " + (Tty.available() ? "loaded" : "unavailable") + ")");
 
-        String[] argv = toArgv(rest);
+        // argv goes through VERBATIM, exactly as upstream's Rish.start does.  Do NOT
+        // prepend the shell: the SERVER supplies /system/bin/sh as argv[0] and appends
+        // what we send.  Sending "/system/bin/sh" ourselves yields
+        // `sh /system/bin/sh -c ...`, which makes the shell read the sh *binary* as a
+        // script — it parses mksh's .rodata and emits a stream of "can't create ...",
+        // "syntax error" and stray string-table fragments.  That looks exactly like fd
+        // corruption and is nothing of the kind; it is one extra argv[0].
+        String[] argv = rest;
         debug("argv=" + java.util.Arrays.toString(argv));
 
         // Always send a NON-EMPTY env, even though the server discards it unless
@@ -171,20 +184,6 @@ public final class Client {
         debug("dir=" + dir + " (the server ignores it unless uid 2000 can traverse it)");
 
         return new Session(protocol).run(argv, env, dir, tty);
-    }
-
-    /**
-     * Our argv is passed through verbatim, exactly as upstream's Rish.start does.
-     *
-     * Do NOT prepend the shell: the SERVER supplies /system/bin/sh as argv[0] and
-     * appends what we send.  Sending "/system/bin/sh" ourselves yields
-     * `sh /system/bin/sh -c ...`, which makes the shell read the sh *binary* as a
-     * script — it parses mksh's .rodata and emits a stream of "can't create ...",
-     * "syntax error" and stray string-table fragments.  That failure looks like fd
-     * corruption and is not; it is just an extra argv[0].
-     */
-    private static String[] toArgv(String[] args) {
-        return args;
     }
 
     /**
@@ -273,26 +272,6 @@ public final class Client {
         return out;
     }
 
-    private static boolean accepted(int version) {
-        for (int v : ACCEPTED_SERVER_VERSIONS) {
-            if (v == version) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static String describeAccepted() {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < ACCEPTED_SERVER_VERSIONS.length; i++) {
-            if (i > 0) {
-                sb.append(", ");
-            }
-            sb.append(ACCEPTED_SERVER_VERSIONS[i]);
-        }
-        return sb.toString();
-    }
-
     private static String describe(Throwable t) {
         StringBuilder sb = new StringBuilder();
         for (Throwable c = t; c != null; c = c.getCause()) {
@@ -317,17 +296,26 @@ public final class Client {
 
     /** Diagnostics on stderr under RISH_DEBUG=1; avoids a liblog dependency. */
     static void debug(String message) {
-        if (!"1".equals(System.getenv("RISH_DEBUG"))) {
-            return;
+        if ("1".equals(System.getenv("RISH_DEBUG"))) {
+            write("rish[debug]: " + message + "\n");
         }
-        write("rish[debug]: " + message + "\n");
+    }
+
+    /** An unconditional diagnostic. Shared with Session so there is one writer. */
+    static void note(String message) {
+        write("rish: " + message + "\n");
     }
 
     private static int fail(int code, String message) {
-        write("rish: " + message + "\n");
+        note(message);
         return code;
     }
 
+    /**
+     * Raw write to fd 2 — never System.err.  Diagnostics must not be buffered behind
+     * the same PrintStream machinery the remote's output bypasses, and must never
+     * throw out of a failure path.
+     */
     private static void write(String s) {
         try {
             byte[] b = s.getBytes("UTF-8");
