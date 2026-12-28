@@ -139,6 +139,14 @@ public final class Client {
                             + MIN_SERVER_VERSION + " this client requires");
         }
 
+        // Somebody else's program in this dex can go on from here, with the binder that
+        // the loader and we have got for it: int run(String[] args, IBinder binder).
+        String program = System.getProperty("rish.program");
+        if (program != null) {
+            return (Integer) Class.forName(program).getMethod("run", String[].class, IBinder.class)
+                    .invoke(null, args, binder);
+        }
+
         // Everything past the first non-flag argument belongs to the remote shell,
         // so our own flags are recognised only at the front.
         byte forced = -1;
