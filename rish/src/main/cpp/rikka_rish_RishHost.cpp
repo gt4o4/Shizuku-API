@@ -145,38 +145,31 @@ static jintArray RishHost_startHost(
         // Before anybody waits for it: from then on the number may be another's.
         int pidfd = open_pidfd(pid);
 
-        auto called = std::make_shared<std::atomic_bool>(false);
-        auto func = [pid, called]() {
-            if (called->exchange(true)) {
-                return;
-            }
-
-            LOGW("client dead, kill forked process");
-            kill(pid, SIGKILL);
-        };
-
+        // Where the client no longer reads, the copying ends and closes our end: the command is told by SIGPIPE, or
+        // hung up on with its terminal. Nothing has to be killed when a copy ends, as it also does when the command
+        // is just about to: a signal then took its status from it.
         if (in_direct) {
             close(stdin_read);
         } else if (in_tty) {
-            transfer_async(stdin_read, ptmx/*, func*/);
+            transfer_async(stdin_read, ptmx);
         } else {
-            transfer_async(stdin_read, stdin_pipe[1]/*, func*/);
+            transfer_async(stdin_read, stdin_pipe[1]);
             close(stdin_pipe[0]);
         }
 
         if (out_direct) {
             close(stdout_write);
         } else if (out_tty) {
-            transfer_async(ptmx, stdout_write, func);
+            transfer_async(ptmx, stdout_write);
         } else {
-            transfer_async(stdout_pipe[0], stdout_write, func);
+            transfer_async(stdout_pipe[0], stdout_write);
             close(stdout_pipe[1]);
         }
 
         if (err_direct) {
             close(stderr_write);
         } else if (!err_tty) {
-            transfer_async(stderr_pipe[0], stderr_write/*, func*/);
+            transfer_async(stderr_pipe[0], stderr_write);
             close(stderr_pipe[1]);
         }
 
