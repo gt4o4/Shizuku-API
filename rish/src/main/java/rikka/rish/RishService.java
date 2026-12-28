@@ -4,12 +4,14 @@ import android.os.Binder;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
+import android.os.Parcelable;
 import android.system.Os;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -21,9 +23,9 @@ public abstract class RishService {
 
     private static final boolean IS_ROOT = Os.getuid() == 0;
 
-    private void createHost(
+    private ParcelFileDescriptor createHost(
             String[] args, String[] env, String dir,
-            byte tty,
+            byte tty, byte direct,
             ParcelFileDescriptor stdin, ParcelFileDescriptor stdout, ParcelFileDescriptor stderr) {
 
         int callingPid = Binder.getCallingPid();
@@ -48,11 +50,12 @@ public abstract class RishService {
             env = null;
         }
 
-        RishHost host = new RishHost(args, env, dir, tty, stdin, stdout, stderr);
-        host.start();
+        RishHost host = new RishHost(args, env, dir, tty, direct, callingPid, stdin, stdout, stderr);
+        ParcelFileDescriptor pidfd = host.start();
         Log.d(TAG, "Forked " + host.getPid());
 
         HOSTS.put(callingPid, host);
+        return pidfd;
     }
 
     private void setWindowSize(long size) {
@@ -82,7 +85,8 @@ public abstract class RishService {
     public abstract void enforceCallingPermission(String func);
 
     public boolean onTransact(int code, @NonNull Parcel data, @Nullable Parcel reply, int flags) {
-        if (code == RishConfig.getTransactionCode(RishConfig.TRANSACTION_createHost)) {
+        boolean direct = code == RishConfig.getTransactionCode(RishConfig.TRANSACTION_createDirectHost);
+        if (direct || code == RishConfig.getTransactionCode(RishConfig.TRANSACTION_createHost)) {
             Log.d(TAG, "TRANSACTION_createHost");
 
             enforceCallingPermission("createHost");
@@ -97,6 +101,7 @@ public abstract class RishService {
 
             data.enforceInterface(RishConfig.getInterfaceToken());
             byte tty = data.readByte();
+            byte directMask = direct ? data.readByte() : 0;
             stdin = data.readFileDescriptor();
             stdout = data.readFileDescriptor();
             if ((tty & RishConstants.ATTY_ERR) == 0) {
@@ -105,8 +110,16 @@ public abstract class RishService {
             String[] args = data.createStringArray();
             String[] env = data.createStringArray();
             String dir = data.readString();
-            createHost(args, env, dir, tty, stdin, stdout, stderr);
+            ParcelFileDescriptor pidfd = createHost(args, env, dir, tty, directMask, stdin, stdout, stderr);
             reply.writeNoException();
+            if (direct) {
+                reply.writeTypedObject(pidfd, Parcelable.PARCELABLE_WRITE_RETURN_VALUE);
+            } else if (pidfd != null) {
+                try {
+                    pidfd.close();
+                } catch (IOException ignored) {
+                }
+            }
             return true;
         } else if (code == RishConfig.getTransactionCode(RishConfig.TRANSACTION_setWindowSize)) {
             Log.d(TAG, "TRANSACTION_setWindowSize");

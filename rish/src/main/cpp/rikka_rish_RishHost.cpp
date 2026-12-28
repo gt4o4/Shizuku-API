@@ -3,6 +3,8 @@
 #include <termios.h>
 #include <fcntl.h>
 #include <cstdlib>
+#include <poll.h>
+#include <sys/syscall.h>
 #include <wait.h>
 #include <android/log.h>
 #include <pthread.h>
@@ -55,17 +57,27 @@ static void initVectorFromBlock(const char **vector, const char *block, int coun
     vector[count] = nullptr;
 }
 
+// Any process by its number, for as long as the descriptor is open. -1 before Linux 5.3.
+static int open_pidfd(pid_t pid) {
+    return (int) syscall(__NR_pidfd_open, pid, 0);
+}
+
 static jintArray RishHost_startHost(
         JNIEnv *env, jclass clazz,
         jbyteArray argBlock, jint argc,
         jbyteArray envBlock, jint envc,
         jbyteArray dirBlock,
-        jbyte tty,
+        jbyte tty, jbyte direct,
         jint stdin_read, jint stdout_write, jint stderr_write) {
 
     bool in_tty = tty & ATTY_IN;
     bool out_tty = tty & ATTY_OUT;
     bool err_tty = tty & ATTY_ERR;
+
+    // A descriptor of the client's that the command gets as it is. For any other we make a pipe and copy.
+    bool in_direct = direct & ATTY_IN;
+    bool out_direct = direct & ATTY_OUT;
+    bool err_direct = direct & ATTY_ERR;
 
     int ptmx = -1;
     if (tty) {
@@ -81,14 +93,15 @@ static jintArray RishHost_startHost(
 
     LOGD("istty stdin %d stdout %d stderr %d", (tty & ATTY_IN) ? 1 : 0, (tty & ATTY_OUT) ? 1 : 0, (tty & ATTY_ERR) ? 1 : 0);
 
-    if (!in_tty) {
-        pipe2(stdin_pipe, 0);
+    // Closed on exec, or a command that starts later holds the input of this one open, and it never sees its end.
+    if (!in_tty && !in_direct) {
+        pipe2(stdin_pipe, O_CLOEXEC);
     }
-    if (!out_tty) {
-        pipe2(stdout_pipe, 0);
+    if (!out_tty && !out_direct) {
+        pipe2(stdout_pipe, O_CLOEXEC);
     }
-    if (!err_tty) {
-        pipe2(stderr_pipe, 0);
+    if (!err_tty && !err_direct) {
+        pipe2(stderr_pipe, O_CLOEXEC);
     }
 
     const char *pargBlock = getBytes(env, argBlock);
@@ -129,6 +142,9 @@ static jintArray RishHost_startHost(
         releaseBytes(env, envBlock, penvBlock);
         releaseBytes(env, dirBlock, pdir);
 
+        // Before anybody waits for it: from then on the number may be another's.
+        int pidfd = open_pidfd(pid);
+
         auto called = std::make_shared<std::atomic_bool>(false);
         auto func = [pid, called]() {
             if (called->exchange(true)) {
@@ -139,30 +155,45 @@ static jintArray RishHost_startHost(
             kill(pid, SIGKILL);
         };
 
-        if (in_tty) {
+        if (in_direct) {
+            close(stdin_read);
+        } else if (in_tty) {
             transfer_async(stdin_read, ptmx/*, func*/);
         } else {
             transfer_async(stdin_read, stdin_pipe[1]/*, func*/);
             close(stdin_pipe[0]);
         }
 
-        if (out_tty) {
+        if (out_direct) {
+            close(stdout_write);
+        } else if (out_tty) {
             transfer_async(ptmx, stdout_write, func);
         } else {
             transfer_async(stdout_pipe[0], stdout_write, func);
             close(stdout_pipe[1]);
         }
 
-        if (!err_tty) {
+        if (err_direct) {
+            close(stderr_write);
+        } else if (!err_tty) {
             transfer_async(stderr_pipe[0], stderr_write/*, func*/);
             close(stderr_pipe[1]);
         }
 
-        auto result = env->NewIntArray(2);
+        auto result = env->NewIntArray(3);
         env->SetIntArrayRegion(result, 0, 1, &pid);
         env->SetIntArrayRegion(result, 1, 1, &ptmx);
+        env->SetIntArrayRegion(result, 2, 1, &pidfd);
         return result;
     } else {
+        // The runtime blocks some signals (SIGPIPE, SIGQUIT), and a program keeps that.
+        for (int number = 1; number < 32; number++) {
+            signal(number, SIG_DFL);
+        }
+        sigset_t all;
+        sigfillset(&all);
+        sigprocmask(SIG_UNBLOCK, &all, nullptr);
+
         if (setsid() < 0) {
             PLOGE("setsid");
             exit(1);
@@ -198,7 +229,9 @@ static jintArray RishHost_startHost(
             LOGD("no need pts");
         }
 
-        if (in_tty) {
+        if (in_direct) {
+            dup2(stdin_read, STDIN_FILENO);
+        } else if (in_tty) {
             dup2(pts, STDIN_FILENO);
             LOGD("pts -> in");
         } else {
@@ -207,7 +240,9 @@ static jintArray RishHost_startHost(
             LOGD("pipe -> in");
         }
 
-        if (out_tty) {
+        if (out_direct) {
+            dup2(stdout_write, STDOUT_FILENO);
+        } else if (out_tty) {
             dup2(pts, STDOUT_FILENO);
             LOGD("pts -> out");
         } else {
@@ -216,7 +251,9 @@ static jintArray RishHost_startHost(
             LOGD("pipe -> out");
         }
 
-        if (err_tty) {
+        if (err_direct) {
+            dup2(stderr_write, STDERR_FILENO);
+        } else if (err_tty) {
             dup2(pts, STDERR_FILENO);
             LOGD("pts -> err");
         } else {
@@ -250,9 +287,24 @@ static void RishHost_setWindowSize(JNIEnv *env, jclass clazz, jint ptmx, jlong s
     setWindowSize(ptmx, size);
 }
 
-static jint RishHost_waitFor(JNIEnv *env, jclass clazz, jint pid) {
+static jint RishHost_waitFor(JNIEnv *env, jclass clazz, jint pid, jint client) {
     if (pid < 0)
         return -1;
+
+    // With the client gone nobody reads what the command says, and nobody can end it.
+    pollfd either[2] = {{open_pidfd(pid), POLLIN, 0}, {open_pidfd(client), POLLIN, 0}};
+    if (either[1].fd == -1 && errno == ESRCH) {
+        either[1].revents = POLLIN;
+    } else if (either[0].fd != -1 && either[1].fd != -1) {
+        TEMP_FAILURE_RETRY(poll(either, 2, -1));
+    }
+    if (either[1].revents && !either[0].revents) {
+        LOGW("client gone, hang up on %d", pid);
+        kill(-pid, SIGHUP);
+    }
+    for (auto &one : either) {
+        if (one.fd != -1) close(one.fd);
+    }
 
     int status;
     int w;
@@ -271,7 +323,7 @@ static jint RishHost_waitFor(JNIEnv *env, jclass clazz, jint pid) {
             return WEXITSTATUS(status);
         } else if (WIFSIGNALED(status)) {
             LOGD("killed by signal %d", WTERMSIG(status));
-            return 0;
+            return 128 + WTERMSIG(status);
         }
     } while (!WIFEXITED(status) && !WIFSIGNALED(status));
 
@@ -281,9 +333,9 @@ static jint RishHost_waitFor(JNIEnv *env, jclass clazz, jint pid) {
 int rikka_rish_RishHost_registerNatives(JNIEnv *env) {
     auto clazz = env->FindClass("rikka/rish/RishHost");
     JNINativeMethod methods[] = {
-            {"start",         "([BI[BI[BBIII)[I", (void *) RishHost_startHost},
+            {"start",         "([BI[BI[BBBIII)[I", (void *) RishHost_startHost},
             {"setWindowSize", "(IJ)V",            (void *) RishHost_setWindowSize},
-            {"waitFor",       "(I)I",             (void *) RishHost_waitFor},
+            {"waitFor",       "(II)I",            (void *) RishHost_waitFor},
     };
     return env->RegisterNatives(clazz, methods, sizeof(methods) / sizeof(methods[0]));
 }

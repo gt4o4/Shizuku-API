@@ -11,6 +11,7 @@ public class RishConfig {
     static final int TRANSACTION_createHost = 0;
     static final int TRANSACTION_setWindowSize = 1;
     static final int TRANSACTION_getExitCode = 2;
+    static final int TRANSACTION_createDirectHost = 3;
 
     private static IBinder binder;
     private static String interfaceToken;

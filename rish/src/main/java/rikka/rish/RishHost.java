@@ -55,22 +55,31 @@ public class RishHost {
     private final String[] env;
     private final String dir;
     private final byte tty;
+    private final byte direct;
+    private final int client;
     private final int stdin;
     private final int stdout;
     private final int stderr;
     private int pid;
     private int ptmx;
-    private int exitCode = Integer.MAX_VALUE;
+    private volatile int exitCode = Integer.MAX_VALUE;
 
+    /**
+     * @param direct which of the three descriptors the command gets as they are, by the bits of tty; for the others
+     *               it gets pipes that we copy from and to
+     * @param client the process that the command is for, and does not outlive
+     */
     public RishHost(
             String[] args, String[] env, String dir,
-            byte tty,
+            byte tty, byte direct, int client,
             ParcelFileDescriptor stdin, ParcelFileDescriptor stdout, ParcelFileDescriptor stderr) {
 
         this.args = args;
         this.env = env;
         this.dir = dir;
         this.tty = tty;
+        this.direct = direct;
+        this.client = client;
         this.stdin = detachFd(stdin);
         this.stdout = detachFd(stdout);
         this.stderr = detachFd(stderr);
@@ -78,8 +87,10 @@ public class RishHost {
 
     /**
      * Fork and execute, start transfer threads.
+     *
+     * @return what tells when the command has ended, for the caller to close; null where the kernel has no such thing
      */
-    public void start() {
+    public ParcelFileDescriptor start() {
         Log.d(TAG, "start");
 
 
@@ -91,12 +102,13 @@ public class RishHost {
                 argBlock, args.length,
                 envBlock, env != null ? env.length : -1,
                 dirBlock,
-                tty, stdin, stdout, stderr);
+                tty, direct, stdin, stdout, stderr);
 
         pid = result[0];
         ptmx = result[1];
 
-        new Thread(() -> exitCode = waitFor(pid)).start();
+        new Thread(() -> exitCode = waitFor(pid, client)).start();
+        return result[2] == -1 ? null : ParcelFileDescriptor.adoptFd(result[2]);
     }
 
     public int getPid() {
@@ -117,9 +129,9 @@ public class RishHost {
             byte[] argBlock, int argc,
             byte[] envBlock, int envc,
             byte[] dirBlock,
-            byte tty, int stdin, int stdout, int stderr);
+            byte tty, byte direct, int stdin, int stdout, int stderr);
 
     private static native void setWindowSize(int ptmx, long size);
 
-    private static native int waitFor(int pid);
+    private static native int waitFor(int pid, int client);
 }
