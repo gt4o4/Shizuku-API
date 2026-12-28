@@ -80,6 +80,21 @@ almost every transaction on an attached `(uid, pid)` client record — including
 `getVersion`, which fails with *"Permission Denial: getVersion from pid=N is not
 an attached client"*. `attachApplication` (code 18) must be the first call.
 
+**Then permission, before the version probe.** `getVersion` is gated on the client
+being *authorised*, not merely attached, and the server keeps its own list of
+authorised uids, which it fills from Android's runtime permission only when it
+starts. After `pm grant <package> moe.shizuku.manager.permission.API_V23` against
+a running server, `dumpsys package` shows the permission granted while every gated
+call still fails with *"Permission Denial: getVersion from pid=N requires
+permission"*. `checkSelfPermission` and `requestPermission` need only the client
+record, so the client checks first and, when refused, has the server open the
+Shizuku app's dialog and waits up to 60 s for the answer (exit 121 otherwise).
+"Allow all the time" updates the running server, its saved list and the runtime
+permission at once; the dialog outlives a client that gave up, and answering it
+later still authorises the next run. The dialog is the only way in short of
+restarting the server: the Shizuku app lists an unauthorised app only if its
+manifest carries `moe.shizuku.client.V3_SUPPORT`, which a terminal app does not.
+
 **The env is sent in full, but the server discards it** unless the array contains
 `RISH_PRESERVE_ENV=1` — it scans for exactly that, then sets `env = null` for a
 non-root server. So `String[0]` and a full environment reach the child identically.
@@ -108,7 +123,7 @@ supply `java.*`; `d8 --lib` re-checks against the framework afterwards.
 
 | file | purpose |
 |---|---|
-| `Client.java` | entered by upstream's `ShizukuShellLoader` with the binder already acquired; attach, version floor, arg parsing, exit-code table. The only `System.exit`. |
+| `Client.java` | entered by upstream's `ShizukuShellLoader` with the binder already acquired; attach, permission, version floor, arg parsing, exit-code table. The only `System.exit`. |
 | `Session.java` | one command end to end: pipes → createHost → pumps → both barriers → real status. Calls no `System.exit` and touches no global state, so it is the seam a privileged-side daemon would cut along. |
 | `Protocol.java` | transaction codes, the single safe `transact` helper, and the local `IShizukuApplication`. |
 | `Pump.java` | joinable byte pump plus the stdin forwarder. |

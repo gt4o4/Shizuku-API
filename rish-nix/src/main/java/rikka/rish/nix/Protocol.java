@@ -33,13 +33,18 @@ import android.os.IInterface;
 import android.os.Parcel;
 import android.os.RemoteException;
 
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
+
 public final class Protocol {
 
     public static final String TOKEN = "moe.shizuku.server.IShizukuService";
 
     /** code = 1 + AIDL id; verified against dev.rikka.shizuku:aidl and the installed server. */
     public static final int TX_GET_VERSION = 3;
+    public static final int TX_REQUEST_PERMISSION = 15;
     public static final int TX_CHECK_SELF_PERMISSION = 16;
+    public static final int TX_SHOULD_SHOW_RATIONALE = 17;
     public static final int TX_ATTACH_APPLICATION = 18;
 
     /** RishConfig.transactionCodeStart, as passed by the manager APK. */
@@ -54,6 +59,10 @@ public final class Protocol {
     private static final String ATTACH_API_VERSION = "shizuku:attach-api-version";
     private static final String ATTACH_PACKAGE_NAME = "shizuku:attach-package-name";
     private static final int API_VERSION = 13;
+
+    private static final String REQUEST_REPLY_ALLOWED = "shizuku:request-permission-reply-allowed";
+    /** Echoed back with the answer.  One request per process, so one code. */
+    private static final int REQUEST_CODE = 0;
 
     private final IBinder binder;
 
@@ -110,6 +119,22 @@ public final class Protocol {
         return call(TX_CHECK_SELF_PERMISSION, null, r -> r.readInt() != 0);
     }
 
+    /**
+     * True when the user has refused this uid for good.  The server then answers
+     * requestPermission with "no" at once and shows nothing.
+     */
+    public boolean shouldShowRequestPermissionRationale() throws Exception {
+        return call(TX_SHOULD_SHOW_RATIONALE, null, r -> r.readInt() != 0);
+    }
+
+    /**
+     * Has the server open the Shizuku app's "allow this app?" dialog.  Returns as
+     * soon as the dialog is started; the answer arrives on {@link AppBinder}.
+     */
+    public void requestPermission() throws Exception {
+        callVoid(TX_REQUEST_PERMISSION, d -> d.writeInt(REQUEST_CODE));
+    }
+
     /** RishHost.getExitCode(): EXIT_CODE_UNSET until the server's reaper runs. */
     public int getExitCode() throws Exception {
         return call(TX_GET_EXIT_CODE, null, Parcel::readInt);
@@ -144,10 +169,12 @@ public final class Protocol {
 
     /**
      * Local IShizukuApplication.  The server needs a binder to call back into or
-     * attachApplication is refused, but we deliberately read nothing out of the
-     * callback: it reports the server version and our permission, both of which we
-     * then fetch synchronously anyway (getVersion / checkSelfPermission), and doing
-     * it synchronously avoids depending on a `oneway` callback having landed.
+     * attachApplication is refused, but we deliberately read nothing out of
+     * bindApplication: it reports the server version and our permission, both of
+     * which we then fetch synchronously anyway (getVersion / checkSelfPermission),
+     * and doing it synchronously avoids depending on a `oneway` callback having
+     * landed.  The answer to requestPermission has no synchronous form, so that one
+     * callback is read, and handed to whoever waits in awaitPermissionResult.
      *
      * showPermissionConfirmation is NOT oneway, so answering every code we are sent
      * is what keeps the server from blocking on us.  Codes are from
@@ -159,6 +186,8 @@ public final class Protocol {
         private static final int TX_REQUEST_PERMISSION_RESULT = 3;
         private static final int TX_SHOW_PERMISSION_CONFIRMATION = 10001;
 
+        private final ArrayBlockingQueue<Boolean> permissionResult = new ArrayBlockingQueue<>(1);
+
         public AppBinder() {
             attachInterface(this, APP_TOKEN);
         }
@@ -168,15 +197,32 @@ public final class Protocol {
             return this;
         }
 
+        /** The user's answer to requestPermission, or null if none came in time. */
+        public Boolean awaitPermissionResult(long timeoutMs) throws InterruptedException {
+            return permissionResult.poll(timeoutMs, TimeUnit.MILLISECONDS);
+        }
+
+        /** oneway void dispatchRequestPermissionResult(int requestCode, in Bundle data) */
+        private void readPermissionResult(Parcel data) {
+            data.enforceInterface(APP_TOKEN);
+            int requestCode = data.readInt();
+            Bundle result = data.readInt() != 0 ? Bundle.CREATOR.createFromParcel(data) : null;
+            if (requestCode == REQUEST_CODE && result != null) {
+                // offer, not put: this is a binder thread and must not wait on us.
+                permissionResult.offer(result.getBoolean(REQUEST_REPLY_ALLOWED, false));
+            }
+        }
+
         @Override
         protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                 throws RemoteException {
             switch (code) {
-                case TX_BIND_APPLICATION:
                 case TX_REQUEST_PERMISSION_RESULT:
+                    readPermissionResult(data);
+                    // fall through to the common answer
+                case TX_BIND_APPLICATION:
                 case TX_SHOW_PERMISSION_CONFIRMATION: {
-                    // Unused by a non-interactive client, but must be answered so
-                    // the server never blocks waiting on us.
+                    // Must be answered so the server never blocks waiting on us.
                     if (reply != null) {
                         reply.writeNoException();
                     }

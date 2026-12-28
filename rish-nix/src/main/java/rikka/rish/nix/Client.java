@@ -37,12 +37,14 @@
  *
  * 3. We run ON the live main looper thread and block it for the whole command.
  *    That is safe, and verified from source rather than assumed: the only inbound
- *    call during a session is the server's bindApplication callback into
- *    Protocol.AppBinder, and IShizukuApplication.aidl declares it `oneway`
- *    (ShizukuService.java calls it at the tail of attachApplication).  A oneway
- *    transaction carries no target thread, so the kernel queues it to the process
- *    work list and a binder pool thread dispatches it -- never the looper.  It
- *    therefore cannot be starved by us blocking here.
+ *    calls during a session are the server's bindApplication callback into
+ *    Protocol.AppBinder (ShizukuService.java calls it at the tail of
+ *    attachApplication) and, when we had to ask for permission, its
+ *    dispatchRequestPermissionResult.  IShizukuApplication.aidl declares both
+ *    `oneway`.  A oneway transaction carries no target thread, so the kernel queues
+ *    it to the process work list and a binder pool thread dispatches it -- never the
+ *    looper.  They therefore cannot be starved by us blocking here, which is what
+ *    lets requestPermission wait for its answer on this thread.
  */
 package rikka.rish.nix;
 
@@ -61,6 +63,9 @@ public final class Client {
      * changed.  A server too old to have the attach-v13 API still fails loudly.
      */
     private static final int MIN_SERVER_VERSION = 13;
+
+    /** How long the user has to answer the Shizuku dialog before we give up. */
+    private static final long PERMISSION_TIMEOUT_MS = 60_000;
 
     static final int EXIT_UNAVAILABLE = 120; // binder gone
     static final int EXIT_DENIED = 121;      // permission not granted
@@ -117,18 +122,21 @@ public final class Client {
         protocol.attachApplication(app, callingPackage);
         debug("attached as " + callingPackage);
 
+        // Permission BEFORE the version probe.  getVersion is gated on it as well, so
+        // an attached but unauthorised client is refused there with the server's raw
+        // "getVersion from pid=N requires permission", and a check placed after it is
+        // never reached.  checkSelfPermission and requestPermission need only the
+        // client record.
+        if (!protocol.checkSelfPermission()) {
+            requestPermission(protocol, app, callingPackage);
+        }
+
         int version = protocol.getVersion();
         debug("server version " + version);
         if (version < MIN_SERVER_VERSION) {
             throw new Protocol.ProtocolMismatch(
                     "Shizuku server version " + version + " is older than the "
                             + MIN_SERVER_VERSION + " this client requires");
-        }
-
-        if (!protocol.checkSelfPermission()) {
-            throw new SecurityException(
-                    "Shizuku has not authorised " + callingPackage
-                            + "; grant it in the Shizuku app");
         }
 
         // Everything past the first non-flag argument belongs to the remote shell,
@@ -184,6 +192,45 @@ public final class Client {
         debug("dir=" + dir + " (the server ignores it unless uid 2000 can traverse it)");
 
         return new Session(protocol).run(argv, env, dir, tty);
+    }
+
+    /**
+     * Ask the user through the Shizuku app, as upstream's Shell.requestPermission does.
+     *
+     * The server keeps its own list of authorised uids and reads Android's runtime
+     * permission into it only when it starts.  So `pm grant <package>
+     * moe.shizuku.manager.permission.API_V23` against a running server changes
+     * nothing here: `dumpsys package` shows the permission granted while attach finds
+     * no entry and every gated call is refused.  "Allow all the time" in the dialog
+     * updates the running server, its saved list and the runtime permission at once.
+     *
+     * The wait is bounded like every other wait in this client.  A dialog nobody
+     * answers must not hang a script, and it stays on the phone after we give up: an
+     * answer given later still authorises the next run.
+     */
+    private static void requestPermission(Protocol protocol, Protocol.AppBinder app,
+                                          String callingPackage) throws Exception {
+        if (protocol.shouldShowRequestPermissionRationale()) {
+            // Refused for good: the server would answer "no" without showing anything.
+            throw new SecurityException(
+                    callingPackage + " is set to denied; allow it in the Shizuku app");
+        }
+        long seconds = PERMISSION_TIMEOUT_MS / 1000;
+        note("Shizuku has not authorised " + callingPackage + " yet: allow it in the"
+                + " dialog on the phone (waiting " + seconds + " s)");
+        protocol.requestPermission();
+        Boolean allowed = app.awaitPermissionResult(PERMISSION_TIMEOUT_MS);
+        if (allowed == null) {
+            throw new SecurityException(
+                    "no answer for " + callingPackage + " within " + seconds + " s; allow"
+                            + " it in the dialog on the phone, then run rish again");
+        }
+        if (!allowed) {
+            // Not only "Deny": the server also answers no by itself when the Shizuku
+            // app is missing from this user.
+            throw new SecurityException("the request for " + callingPackage + " was refused");
+        }
+        debug("authorised by the user");
     }
 
     /**
