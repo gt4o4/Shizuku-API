@@ -30,8 +30,12 @@
  */
 package rikka.rish.nix;
 
+import android.os.DeadObjectException;
+import android.os.ParcelFileDescriptor;
 import android.system.ErrnoException;
 import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructPollfd;
 
 import java.io.FileDescriptor;
 import java.io.IOException;
@@ -53,7 +57,13 @@ public final class Session {
     /** "ran, but we could not write its output — so the output is truncated" */
     public static final int STATUS_WRITE_FAILED = 119;
 
+    private static final FileDescriptor[] OURS = {
+            FileDescriptor.in, FileDescriptor.out, FileDescriptor.err};
+
     private final Protocol protocol;
+
+    /** What the server says the remote's end by, if it does: see {@link #run}. */
+    private ParcelFileDescriptor pidfd;
 
     public Session(Protocol protocol) {
         this.protocol = protocol;
@@ -69,6 +79,56 @@ public final class Session {
      *            writes is merged by the terminal — exactly as a real tty behaves.
      */
     public int run(String[] argv, String[] env, String dir, byte tty) throws Exception {
+        // A pipe of ours the command can have as it is, with nobody between it and the
+        // other end: it sees the end of its input, and a reader that is gone is a SIGPIPE
+        // to it.  A file or our terminal it cannot do as much with (SELinux lets the shell
+        // user use a file of an app's and not open it, and not touch its terminal), so
+        // for those there are pipes and pumps as before, and for all of them with a
+        // server that does not know this or will not have what we give it.
+        byte direct = tty == 0 && !opensAgain(argv) ? pipes() : 0;
+        if (direct != 0) {
+            try {
+                return run(argv, env, dir, tty, direct);
+            } catch (NotDirect e) {
+                Client.debug("no direct descriptors: " + e.getMessage());
+            }
+        }
+        return run(argv, env, dir, tty, (byte) 0);
+    }
+
+    private static final class NotDirect extends Exception {
+        NotDirect(String why) {
+            super(why);
+        }
+    }
+
+    /** Which of our descriptors are pipes, sockets or devices, by the bits of the tty mask. */
+    private static byte pipes() throws ErrnoException {
+        byte mask = 0;
+        for (int i = 0; i < OURS.length; i++) {
+            int mode = Os.fstat(OURS[i]).st_mode;
+            if (OsConstants.S_ISFIFO(mode) || OsConstants.S_ISSOCK(mode)
+                    || OsConstants.S_ISCHR(mode) && !Os.isatty(OURS[i])) {
+                mask |= 1 << i;
+            }
+        }
+        return mask;
+    }
+
+    /**
+     * Whether the command names one of its streams, which opens it a second time.  A pipe
+     * may be opened by whoever made it, and ours is not the shell user's.
+     */
+    private static boolean opensAgain(String[] argv) {
+        for (String word : argv) {
+            if (word.contains("/dev/std") || word.contains("/dev/fd/") || word.contains("/proc/self/fd/")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private int run(String[] argv, String[] env, String dir, byte tty, byte direct) throws Exception {
         // The mask arrives already normalised by Client.sanitise, so it is one of
         // 0, 2, 3, 6, 7 and this derivation is safe.
         final boolean separateStderr = (tty & Tty.ATTY_ERR) == 0;
@@ -90,9 +150,9 @@ public final class Session {
         FileDescriptor[] stderr = null;
         int ttyFd = -1;
         try {
-            stdin = Os.pipe();
-            stdout = Os.pipe();
-            stderr = separateStderr ? Os.pipe() : null;
+            stdin = (direct & Tty.ATTY_IN) != 0 ? null : Os.pipe();
+            stdout = (direct & Tty.ATTY_OUT) != 0 ? null : Os.pipe();
+            stderr = !separateStderr || (direct & Tty.ATTY_ERR) != 0 ? null : Os.pipe();
 
             // Raw mode only when we actually forward this terminal's input: that is
             // the sole case where the REMOTE line discipline does the echoing, so
@@ -102,7 +162,7 @@ public final class Session {
             if ((tty & Tty.ATTY_IN) != 0) {
                 ttyFd = Tty.rawMode(tty);
             }
-            return runLocked(argv, env, dir, tty, separateStderr, stdin, stdout, stderr);
+            return runLocked(argv, env, dir, tty, direct, separateStderr, stdin, stdout, stderr);
         } finally {
             // restore() is idempotent and a no-op when rawMode never succeeded.
             Tty.restore();
@@ -114,30 +174,43 @@ public final class Session {
         }
     }
 
-    private int runLocked(String[] argv, String[] env, String dir, byte tty,
+    private int runLocked(String[] argv, String[] env, String dir, byte tty, byte direct,
                           boolean separateStderr,
                           FileDescriptor[] stdin, FileDescriptor[] stdout,
                           FileDescriptor[] stderr) throws Exception {
         try {
-            protocol.callVoid(Protocol.TX_CREATE_HOST, d -> {
+            boolean created = protocol.call(direct == 0 ? Protocol.TX_CREATE_HOST : Protocol.TX_CREATE_DIRECT_HOST, d -> {
                 d.writeByte(tty);
-                d.writeFileDescriptor(stdin[0]);   // remote stdin  (read end)
-                d.writeFileDescriptor(stdout[1]);  // remote stdout (write end)
+                if (direct != 0) {
+                    d.writeByte(direct);
+                }
+                d.writeFileDescriptor(stdin == null ? OURS[0] : stdin[0]);    // remote stdin  (read end)
+                d.writeFileDescriptor(stdout == null ? OURS[1] : stdout[1]);  // remote stdout (write end)
                 if (separateStderr) {
-                    d.writeFileDescriptor(stderr[1]);
+                    d.writeFileDescriptor(stderr == null ? OURS[2] : stderr[1]);
                 }
                 d.writeStringArray(argv);
                 d.writeStringArray(env == null ? new String[0] : env);
                 d.writeString(dir == null ? "/" : dir);
-            });
+            }, reply -> {
+                pidfd = direct == 0 ? null : reply.readTypedObject(ParcelFileDescriptor.CREATOR);
+                return true;
+            }, direct == 0 ? null : false);
+            if (!created) {
+                throw new NotDirect("the server does not know them");
+            }
+        } catch (DeadObjectException e) {
+            // Also the answer to a descriptor that the server may not have.
+            if (direct == 0 || !protocol.isAlive()) {
+                throw e;
+            }
+            throw new NotDirect("one was refused");
         } finally {
             // The server holds its own dups now; keeping these open would prevent
             // us from ever seeing EOF.
-            closeQuietly(stdin[0]);
-            closeQuietly(stdout[1]);
-            if (separateStderr) {
-                closeQuietly(stderr[1]);
-            }
+            closeQuietly(stdin == null ? null : stdin[0]);
+            closeQuietly(stdout == null ? null : stdout[1]);
+            closeQuietly(stderr == null ? null : stderr[1]);
         }
 
         // Window size is reported whenever a pty exists — NOT only when we went raw.
@@ -152,17 +225,22 @@ public final class Session {
         // In pty mode the remote's stderr comes back merged on the pty, so it must go
         // to fd 1.  Writing merged pty output to fd 2 is upstream's "output arrives on
         // stderr" behaviour.
-        Pump outPump = new Pump("rish-stdout", stdout[0], FileDescriptor.out);
-        Pump errPump = separateStderr
-                ? new Pump("rish-stderr", stderr[0], FileDescriptor.err)
-                : null;
-        Thread inPump = Pump.stdinForwarder(FileDescriptor.in, stdin[1]);
-
-        outPump.start();
+        Pump outPump = stdout == null ? null : new Pump("rish-stdout", stdout[0], FileDescriptor.out);
+        Pump errPump = stderr == null ? null : new Pump("rish-stderr", stderr[0], FileDescriptor.err);
+        if (outPump != null) {
+            outPump.start();
+        }
         if (errPump != null) {
             errPump.start();
         }
-        inPump.start();
+        if (stdin != null) {
+            Pump.stdinForwarder(FileDescriptor.in, stdin[1]).start();
+        }
+
+        // With a direct output its end says nothing about the remote's.
+        if (pidfd != null) {
+            awaitEnd(pidfd);
+        }
 
         // BARRIER 1 (data): run the output streams to EOF, then join.  EOF is the
         // only event causally after the remote's bytes have traversed the server's
@@ -188,7 +266,7 @@ public final class Session {
         IOException lost = firstRealFailure(outPump, errPump);
         if (lost != null) {
             warn("could not write the remote's output: " + lost.getMessage()
-                    + " (" + outPump.bytes() + " bytes delivered on stdout"
+                    + " (" + (outPump == null ? 0 : outPump.bytes()) + " bytes copied to stdout"
                     + (errPump == null ? "" : ", " + errPump.bytes() + " on stderr") + ")");
             return STATUS_WRITE_FAILED;
         }
@@ -245,8 +323,10 @@ public final class Session {
         long probeEvery = POLL_STEP_MS;
         long nextProbe = System.nanoTime();
         while (true) {
-            if (!out.isAlive() && (err == null || !err.isAlive())) {
-                out.join();
+            if ((out == null || !out.isAlive()) && (err == null || !err.isAlive())) {
+                if (out != null) {
+                    out.join();
+                }
                 if (err != null) {
                     err.join();
                 }
@@ -275,11 +355,12 @@ public final class Session {
             }
             // join with a timeout rather than sleeping: this returns the instant a
             // pump ends, so the probe cadence above costs no teardown latency.
-            out.join(POLL_STEP_MS);
-            if (out.isAlive() || err == null) {
-                continue;
+            if (out != null) {
+                out.join(POLL_STEP_MS);
             }
-            err.join(POLL_STEP_MS);
+            if (err != null && (out == null || !out.isAlive())) {
+                err.join(POLL_STEP_MS);
+            }
         }
     }
 
@@ -308,9 +389,9 @@ public final class Session {
                     warn("server reported no exit status for this session");
                     return STATUS_UNAVAILABLE;
                 }
-                // WEXITSTATUS is already 0-255. Note the server maps a SIGNALLED
-                // remote to 0, so `kill -9` inside the payload cannot be distinguished
-                // from success — a server limitation, documented in RISH-INTEROP.md.
+                // WEXITSTATUS is already 0-255.  Upstream's server maps a SIGNALLED
+                // remote to 0, so that `kill -9` inside the payload looks like success;
+                // ours says 128 + the signal, as a shell does.
                 return v & 0xff;
             }
             if (System.nanoTime() - deadline > 0) {
@@ -347,7 +428,25 @@ public final class Session {
         }
     }
 
+    private static void awaitEnd(ParcelFileDescriptor pidfd) throws IOException {
+        StructPollfd ended = new StructPollfd();
+        ended.fd = pidfd.getFileDescriptor();
+        ended.events = (short) OsConstants.POLLIN;
+        for (boolean again = true; again; ) {
+            try {
+                Os.poll(new StructPollfd[] {ended}, -1);
+                again = false;
+            } catch (ErrnoException e) {
+                again = e.errno == OsConstants.EINTR;
+            }
+        }
+        pidfd.close();
+    }
+
     private static void closeQuietly(FileDescriptor fd) {
+        if (fd == null) {
+            return;
+        }
         try {
             Os.close(fd);
         } catch (ErrnoException ignored) {

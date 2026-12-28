@@ -57,6 +57,17 @@ Neither is a flush race, which is why adding a trailing `sleep` does not help.
 - **Three separate pipes, pumped in Java**, each from its own named field. Java
   threads can be *joined*, and the join is the real fix for truncation: every byte
   reaches a `write(2)` before the process may exit.
+- **No pipe at all where the command can have ours.** Without a terminal, whichever of
+  our three descriptors is a pipe, a socket or a device goes to the command as it is
+  (transaction 3, `createDirectHost`, of the server in this fork's branch `shizuku`):
+  it sees the end of its input, a reader that is gone is a SIGPIPE to it (status 141,
+  as in any shell), a loop around `rish` keeps its own input, and nothing is copied.
+  The server answers with a pidfd, which says when the command has ended. A file and
+  our terminal are still pumped: the shell user may use an app's file but not open it
+  (`/dev/stdin`), and may not have its terminal at all. A command line that names
+  `/dev/stdin`, `/dev/stdout`, `/dev/stderr` or `/dev/fd/N` gets pipes of the server's
+  for all three, since a pipe can be opened again by whoever made it only. A server
+  that does not know the transaction gets the old one.
 - **Two independent barriers**: drain both output streams to EOF and join the
   pumps (data), then await the status (status). Neither alone is sufficient — EOF
   without a join still races `System.exit`, and the status says nothing about
@@ -94,6 +105,10 @@ permission at once; the dialog outlives a client that gave up, and answering it
 later still authorises the next run. The dialog is the only way in short of
 restarting the server: the Shizuku app lists an unauthorised app only if its
 manifest carries `moe.shizuku.client.V3_SUPPORT`, which a terminal app does not.
+
+**`-Drish.program=CLASS` hands over to somebody else's program** in the same dex, after
+attach and permission: `static int run(String[] args, IBinder binder)`. The loader and
+this client are then its way to Shizuku's binder.
 
 **The env is sent in full, but the server discards it** unless the array contains
 `RISH_PRESERVE_ENV=1` — it scans for exactly that, then sets `env = null` for a

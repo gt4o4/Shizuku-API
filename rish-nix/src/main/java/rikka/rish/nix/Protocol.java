@@ -10,7 +10,8 @@
  *
  *   public  IShizukuService  ...  code = 1 + the id declared in IShizukuService.aidl
  *   private rish protocol    ...  code = 30000 + {0 createHost, 1 setWindowSize,
- *                                                 2 getExitCode}
+ *                                                 2 getExitCode,
+ *                                                 3 createDirectHost, gt4o4's server only}
  *
  * The 30000 base and the interface token are published nowhere; upstream's
  * manager APK passes them to RishConfig.init() at runtime.  They are pinned here
@@ -52,6 +53,7 @@ public final class Protocol {
     public static final int TX_CREATE_HOST = RISH_BASE;
     public static final int TX_SET_WINDOW_SIZE = RISH_BASE + 1;
     public static final int TX_GET_EXIT_CODE = RISH_BASE + 2;
+    public static final int TX_CREATE_DIRECT_HOST = RISH_BASE + 3;
 
     /** RishHost.exitCode's initial value: "the reaper thread has not run yet". */
     public static final int EXIT_CODE_UNSET = Integer.MAX_VALUE;
@@ -87,6 +89,11 @@ public final class Protocol {
      * so it can be recycled here and never escapes as a dangling Parcel.
      */
     public <T> T call(int code, Body body, Reader<T> reader) throws Exception {
+        return call(code, body, reader, null);
+    }
+
+    /** With an answer of our own for a server that does not know the transaction. */
+    public <T> T call(int code, Body body, Reader<T> reader, T unknown) throws Exception {
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
         try {
@@ -95,6 +102,9 @@ public final class Protocol {
                 body.write(data);
             }
             if (!binder.transact(code, data, reply, 0)) {
+                if (unknown != null) {
+                    return unknown;
+                }
                 throw new ProtocolMismatch(
                         "server refused transaction " + code
                                 + "; the Shizuku private protocol has changed");
@@ -105,6 +115,10 @@ public final class Protocol {
             reply.recycle();
             data.recycle();
         }
+    }
+
+    public boolean isAlive() {
+        return binder.pingBinder();
     }
 
     public void callVoid(int code, Body body) throws Exception {
